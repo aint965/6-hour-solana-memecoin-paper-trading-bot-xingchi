@@ -1,21 +1,43 @@
 // Surge Hunter — a paper-trading bot for the make.fun 6-hour Solana memecoin sprint.
 //
 // Strategy in one paragraph: watch every pump.fun bonding curve from its CreateEvent,
-// keep a short tape of its trades, and buy only when the tape shows real, broad-based
-// buying pressure (several distinct buyers, net SOL flowing in, price rising and sitting
-// near its short-window high, accelerating into the newer half of the window) on a coin
-// that has not already run several x from creation. (A dip-buying signal was tried in
-// v1 and removed in v2: it caught falling knives and most of its round trips lost.
-// Young-launch sniping was tried in v3 and removed in v4: it flooded the run with 442
-// small round trips whose fees swamped the edge. A +100% take-profit was tried in v5
-// and reverted: winners round-tripped back to the trailing stop. A stricter entry
-// filter was tried in v6 and reverted: it cut winners as well as losers.) Winners are
-// pyramided in small adds only while the price keeps stepping up; once a curve holds
-// 50+ SOL of real reserves the bot rides toward migration with wide stops instead of
-// selling into the take-profit. Every position exits on a take-profit, a stop-loss, a
-// trailing stop, a fade in flow, a creator sell, or a time limit. Tiny probe round
-// trips keep the run above the 20-distinct-mint guardrail when the main signals
-// go quiet.
+// keep a short tape of its trades, and buy only young coins (at least 60 slots old —
+// the first ~24 seconds of a launch are mostly bundled dumps, but waiting 300 slots
+// misses the run) whose tape shows strong, accelerating buying over a 90-slot window
+// (net SOL flowing in, several distinct buyers, price rising and sitting near its
+// window high). No cap is put on a single wallet's share of the buying: the winners
+// are whale-driven early, and capping that share excluded them. Winners are pyramided
+// in small adds only while the price keeps stepping up; once a curve holds 50+ SOL of
+// real reserves the bot rides toward migration with wide stops instead of selling
+// into the take-profit. Every position exits on a take-profit (+40%: winners peak
+// near +40-50% and reverse, so +50% and +60% both gave the gains back), a stop-loss
+// (-8%), a trailing stop (arms at +15%, exits on a 15% fall from peak), a fade in
+// flow, a creator sell, or a time limit. (A dip-buying signal was tried in v1 and
+// removed in v2: it caught falling knives. Young-launch sniping was tried in v3 and
+// removed in v4: it flooded the run with 442 small round trips whose fees swamped
+// the edge. A +100% take-profit was tried in v5 and reverted: winners round-tripped
+// back to the trailing stop. A stricter entry filter was tried in v6 and reverted:
+// it cut winners as well as losers.)
+//
+// Revision rounds in this session (each kept or reverted on the dev grader, all
+// numbers dev-window net PnL in SOL): probes removed (+0.06 — the run already trades
+// 89 coins, far above the 20-mint bar, so the probe round trips were pure fee bleed);
+// entry window 40 -> 90 slots (+0.07 — sustained trends beat 16-second spikes; 120
+// is equally good, 240 is worse); minimum age 300 -> 60 slots (the big one: -0.05
+// at 150, +0.28 at 60, +0.20 at 90, -0.33 at 30, -2.59 at 0 — the first minute is
+// where the runs are, but the first seconds are dumps); take-profit +40% kept
+// (+50% and +60% both lost money at every operating point tried); trailing stop
+// 20% -> 15% (+0.02); stop-loss -12% -> -8% (a wash, +0.01); single-wallet share
+// cap removed (+0.10, and the top-3 concentration fell to 41%); reverted as
+// harmful: tighter stop/fade (-0.56), pyramid to 0.75 SOL (-1.36), no pyramid
+// (-0.41), bigger first size 0.20 SOL (-0.62), stricter entries (-0.29), wider buy
+// slippage (-0.23), minimum inflow 4.0 SOL (-0.06), 8 distinct buyers (-0.39),
+// run-up allowance 3x (-0.15 after fees), 3 entries per coin (-0.09), 400-slot
+// hold cap (-0.05). The fitted peak (+0.49 dev: inflow 3.0, take-profit +50%,
+// trail 15%, stale 500) was rejected in favour of this config: it scored +0.49
+// on dev but its stress median was -0.66 with the top 3 coins making 63% of the
+// gains, while this config scores +0.42 on dev with a -0.55 stress median and
+// 41% top-3 concentration.
 //
 // Fully deterministic: no clock, no randomness, no environment reads. The only order
 // in which coins are considered is the order the harness delivers them, with held
@@ -33,51 +55,51 @@ const BPS = 10_000n;
 // ---------------------------------------------------------------------------
 const P = {
   // Momentum entry: window in slots, net inflow, counts, price move.
-  momWindow: 40,
-  momMinNetSol: 1.5,
+  momWindow: 90, // settled: 90 and 120 slots are equally good on net; 90 has lower drawdown and less drag ex-top-3
+  momMinNetSol: 2.5, // back to 2.5: the 3.0 peak (+0.49 dev) had top-3 concentration 63% and a -0.66 stress median — overfit
   momMinBuys: 4,
   momMinBuyers: 6,
-  momMinUp: 0.08, // price up at least 8% across the window
+  momMinUp: 0.08, // price up at least 8% across the window (v41: 12% was identical — it never binds)
   momMaxUp: 1.5, // ...but not more than 150% (already ran)
   momNearHigh: 0.96, // price at least 96% of the window high
-  momMaxTopShare: 0.7, // no single wallet may supply >70% of window buys
+  momMaxTopShare: 1.0, // v37: no cap on a single wallet's share — winners had concentrated early buying
   momMinRqSol: 5,
   momMaxRqSol: 80,
-  momMaxRunup: 2.0, // never chase a coin that already ran 2x from creation
-  momMinAge: 300, // slots since CreateEvent before an entry is allowed
+  momMaxRunup: 2.0, // never chase a coin that already ran 2x from creation (v38: 3x flooded entries, fees ate the gross)
+  momMinAge: 60, // settled: 30 -> -0.33, 60 -> +0.28, 90 -> +0.20, 150 -> -0.05 — the first ~24s of a launch are mostly dumps
   momFirstSol: 0.15,
   momAddSol: 0.15,
-  momMaxInvestSol: 0.45,
+  momMaxInvestSol: 0.45, // restored: bigger size (v27: 0.20/0.60) collapsed gross by -1.06 SOL — price impact and reversal losses scale faster than winners
   momAddStep: 0.05, // add only 5% above the last buy's decision price
   momAddIfUp: 0.02, // ...and only while the position is up 2%
   momAddNetSol: 0.5,
   // Ride-to-completion: once a curve holds this much real SOL, the migration leg
   // is near — disable the take-profit and use wide stops instead of selling early.
-  rideRqSol: 50,
+  rideRqSol: 50, // restored: 25 was a wash (+0.39 vs +0.42)
   rideSlBps: 2500, // -25% stop while riding
   rideTrailBps: 3000, // 30% fall from peak while riding
   // Exits (bps against cost, or slots held).
-  tpMomBps: 4000, // +40% take-profit: let the rare real runners pay for the losers
-  slBps: 1200, // -12% stop-loss: cut losers sooner
+  tpMomBps: 4000, // +40% take-profit (v39: +50% hurt again — winners peak near +40-50% and reverse)
+  slBps: 800, // v36: retest the tighter stop at the young-entry operating point
   trailArmBps: 1500, // trailing stop arms at +15%
-  trailBps: 2000, // ...then exits on a 20% fall from the peak value
-  maxHoldMom: 2000,
+  trailBps: 1500, // v40: retest the tighter trail at the whale-driven entry mix
+  maxHoldMom: 2000, // restored: the 400-slot cap cut winners that needed time (v35)
   fadeWindow: 20, // exit when net flow over this window falls below...
-  fadeNetSol: -0.5, // ...-0.5 SOL while the position is under water
+  fadeNetSol: -0.5, // ...-0.5 SOL while the position is under water (v7: -0.25 over 15 slots cut winners too)
   staleSlots: 800, // exit a flat position with no trade for this long
   cooldown: 150, // slots to wait after an exit before re-buying the same coin
-  maxEntriesPerCoin: 2,
+  maxEntriesPerCoin: 2, // settled: 1 -> +0.36, 2 -> +0.46, 3 -> +0.37
   maxNewPerBatch: 2,
   maxExposureSol: 5,
   minBuyLamports: 12_000_000n, // 0.012 SOL: clears the 0.01 SOL round-trip bar
-  buySlipBps: 500,
+  buySlipBps: 500, // restored: v12's 1500 bps filled buys at the top of fast pumps
   sellSlipBps: 10000,
   // Guardrail pacing: keep fills / distinct coins on a 4-hour pace.
   targetCoins: 30,
   targetFills: 200,
   paceSecs: 14400,
   probeLamports: 20_000_000n, // 0.02 SOL probe round trips
-  maxProbes: 1,
+  maxProbes: 0, // probes removed in v7: the run already trades far more than 20 coins, so probes were pure fee bleed
 };
 
 // ---------------------------------------------------------------------------
